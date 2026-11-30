@@ -750,7 +750,7 @@ PLAN_CREDITS = {
 }
 
 FREE_TRIAL_CREDITS = 30          # new accounts; one credit equals one audio minute
-MIN_HUMAN_WORKER_RATING = 3.5
+MIN_HUMAN_WORKER_RATING = 3.0
 MIN_PROOFREADER_RATING = 4.5     # only top-rated workers may proofread
 TOPUP_VALID_DAYS = 365           # bought credits last a year
 REFILL_DAYS = 30                 # yearly plan tops up every 30 days
@@ -7952,6 +7952,9 @@ def _human_worker_retraining_updates(profile, deadline_return_count, now):
     (Module 6 only) and a supervised job to rebuild the worker's rating.
     """
     profile = profile or {}
+    # Retraining is now triggered only by a rating below the required average
+    # (see _human_rating_check_standing); missed deadlines and shifts no longer flag a worker.
+    return {}
     if deadline_return_count < HUMAN_WORKER_DEADLINE_LOCKOUT_RETURNS or profile.get("workerApproved") is not True:
         return {}
     if profile.get("worker_retraining_review_required") is True:
@@ -8159,7 +8162,7 @@ def _human_shift_tracking_start(profile):
     return None
 
 
-async def _human_shift_demote_worker(uid, profile, reason):
+async def _human_shift_demote_worker(uid, profile, reason, typing_retest=False):
     """Automatically return a worker to the Training Room (Module 6 only).
 
     Same outcome as the super admin's 'retrain' decision, without admin action."""
@@ -8170,6 +8173,8 @@ async def _human_shift_demote_worker(uid, profile, reason):
         }, merge=True)
     await _human_archive_retraining_attempts(uid, [final_level])
     note = "Your work access was paused automatically: %s Please retake Module %d only; your other modules stay passed and you do not pay for training again." % (reason, final_level)
+    if typing_retest:
+        note += " You must also pass the typing test again before you can submit Module %d." % final_level
     updates = {
         "role": "trainee", "workerApproved": False, "trainingRoomAccess": True,
         "trainingStatus": "active", "traineeStatus": "enrolled", "trainingPaymentStatus": "paid",
@@ -8182,6 +8187,7 @@ async def _human_shift_demote_worker(uid, profile, reason):
         "worker_retraining_review_reason": reason,
         "humanShiftLockoutAt": firestore.SERVER_TIMESTAMP,
         "humanShiftAutoDemotedAt": firestore.SERVER_TIMESTAMP,
+        "typing_retest_required": bool(typing_retest),
         "is_available": False, "workerTermsStatus": firestore.DELETE_FIELD,
         "updatedAt": firestore.SERVER_TIMESTAMP,
     }
@@ -8278,20 +8284,7 @@ async def _human_shift_reconcile(uid, profile=None, now=None):
                 await asyncio.to_thread(user_ref.set, retraining, merge=True)
                 profile.update({key: value for key, value in retraining.items() if key != "updatedAt"})
                 locked = True
-        if current_date.weekday() == 4 and profile.get("workerApproved") is True:
-            # Friday's shift is over: judge the whole Mon-Fri week.
-            week_monday = current_date - timedelta(days=4)
-            tracking_start = _human_shift_tracking_start(profile)
-            if tracking_start and tracking_start <= week_monday and week_monday >= HUMAN_SHIFT_WEEKLY_RULE_START:
-                attended_count = await _human_shift_week_attended(uid, week_monday)
-                if attended_count < HUMAN_SHIFT_MIN_WEEKLY:
-                    reason = "You clocked in to %d shift%s in the week of %s; at least %d are required every week." % (
-                        attended_count, "" if attended_count == 1 else "s", week_monday.strftime("%d %b %Y"), HUMAN_SHIFT_MIN_WEEKLY)
-                    await _human_shift_demote_worker(uid, profile, reason)
-                    profile.update({"workerApproved": False, "role": "trainee", "worker_retraining_required": True, "is_available": False})
-                    profile["humanShiftLastEvaluatedDate"] = current_date.isoformat()
-                    await asyncio.to_thread(user_ref.set, {"humanShiftLastEvaluatedDate": current_date.isoformat(), "humanShiftMissesConsecutive": consecutive}, merge=True)
-                    return profile
+        # Weekly shift attendance no longer sends a worker back to the Training Room.
         current_date += timedelta(days=1)
     await asyncio.to_thread(user_ref.set, {
         "humanShiftMissesConsecutive": consecutive,
@@ -8989,10 +8982,12 @@ def _human_worker_rating_for_job(job, worker_uid):
     return rating if math.isfinite(rating) and 1 <= rating <= 5 else None
 
 
-def _human_worker_rating_summary_from_jobs(jobs, worker_uid):
+def _human_worker_rating_summary_from_jobs(jobs, worker_uid, excluded_job_ids=None):
+    excluded = {str(item) for item in (excluded_job_ids or [])}
     ratings = [
         rating for job in (jobs or [])
-        if (rating := _human_worker_rating_for_job(job, worker_uid)) is not None
+        if str((job or {}).get("id") or "") not in excluded
+        and (rating := _human_worker_rating_for_job(job, worker_uid)) is not None
     ]
     return {
         "average": round(sum(ratings) / len(ratings), 2) if ratings else None,
@@ -9034,6 +9029,13 @@ async def _human_worker_submitted_jobs(worker_uid):
         return 0
 
 
+def _human_rating_with_default(summary):
+    """A worker with no ratings yet starts at the default 5/5."""
+    if summary.get("average") is None or not int(summary.get("count") or 0):
+        return {"average": HUMAN_DEFAULT_WORKER_RATING, "count": 0, "default": True}
+    return summary
+
+
 async def _human_worker_rating_summary(worker_uid, profile=None, force_refresh=False):
     profile = profile or {}
     if not force_refresh and "worker_rating_count" in profile:
@@ -9042,12 +9044,19 @@ async def _human_worker_rating_summary(worker_uid, profile=None, force_refresh=F
             average = float(profile.get("worker_rating_average")) if count else None
             if average is not None and not math.isfinite(average):
                 average = None
-            return {"average": round(average, 2) if average is not None else None, "count": count}
+            return _human_rating_with_default({"average": round(average, 2) if average is not None else None, "count": count})
         except (TypeError, ValueError):
             pass
+    if not profile and db and worker_uid:
+        try:
+            snap = await asyncio.to_thread(db.collection("users").document(str(worker_uid)).get)
+            profile = (snap.to_dict() if snap.exists else None) or {}
+        except Exception:
+            profile = {}
     snapshots = await _human_worker_job_snapshots(worker_uid, include_legacy_segments=True)
     summary = _human_worker_rating_summary_from_jobs(
-        [(snapshot.to_dict() or {}) for snapshot in snapshots], worker_uid,
+        [{**(snapshot.to_dict() or {}), "id": snapshot.id} for snapshot in snapshots], worker_uid,
+        excluded_job_ids=profile.get("worker_rating_reset_jobs"),
     )
     if db and worker_uid:
         await asyncio.to_thread(
@@ -9055,7 +9064,7 @@ async def _human_worker_rating_summary(worker_uid, profile=None, force_refresh=F
             {"worker_rating_average": summary["average"], "worker_rating_count": summary["count"]},
             merge=True,
         )
-    return summary
+    return _human_rating_with_default(summary)
 
 
 async def _human_worker_has_active_assignment(worker_uid):
@@ -10696,9 +10705,9 @@ async def human_list_jobs(request: Request, scope: str = "mine", owner: str = ""
         if not worker_meets_rating:
             average = worker_rating_summary["average"]
             claim_block_reason = (
-                f"Your current average is {average:.2f}/5; a rating of at least 3.5/5 is required to see Available Jobs."
+                f"Your current average is {average:.2f}/5; a rating of at least 3/5 is required to see Available Jobs."
                 if average is not None else
-                "New workers complete 3 supervised starter jobs assigned by an admin. The Rating Agent rates you after the third, and a rating of at least 3.5/5 opens Available Jobs."
+                "A rating of at least 3/5 is required to see Available Jobs."
             )
         elif worker_active_assignment:
             claim_block_reason = "Finish your current assignment before claiming another."
@@ -13714,6 +13723,12 @@ async def admin_deduct_worker_job_payment(job_id: str, request: Request):
         raise HTTPException(status_code=400, detail="Choose the submitted segment to adjust.")
     if deduction_amount <= 0 or not reason:
         raise HTTPException(status_code=400, detail="Enter a positive deduction and a reason for the record.")
+    return await _human_worker_deduct(job_id, source, segment_id, deduction_amount, reason, (admin.get("email") or "").lower())
+
+
+async def _human_worker_deduct(job_id, source, segment_id, deduction_amount, reason, admin_email):
+    """Add (or, when negative, take back) a deduction on one worker earning.
+    deduction_amount=None deducts everything still unpaid on that earning."""
     job_ref = db.collection(HUMAN_JOB_COLLECTION).document(job_id)
     job_snapshot = await asyncio.to_thread(job_ref.get)
     job = job_snapshot.to_dict() or {}
@@ -13732,7 +13747,11 @@ async def admin_deduct_worker_job_payment(job_id: str, request: Request):
         raise HTTPException(status_code=409, detail="Already-paid earnings cannot be adjusted.")
     gross = int(item.get("gross_amount_kes") or item.get("amount_kes") or 0)
     previous_deduction = int(item.get("deduction_kes") or 0)
-    new_deduction = previous_deduction + deduction_amount
+    if deduction_amount is None:
+        deduction_amount = gross - previous_deduction
+    new_deduction = max(0, previous_deduction + deduction_amount)
+    if deduction_amount == 0:
+        return {"job_id": job_id, "source": source, "deduction_kes": 0, "total_deduction_kes": previous_deduction, "gross_amount_kes": gross, "amount_kes": gross - previous_deduction, "reason": reason}
     if new_deduction > gross:
         raise HTTPException(status_code=400, detail=f"The deduction cannot exceed the unpaid gross amount of KES {gross - previous_deduction}.")
     new_amount = gross - new_deduction
@@ -13785,10 +13804,10 @@ async def admin_deduct_worker_job_payment(job_id: str, request: Request):
         "worker_email": item.get("worker_email") or "", "worker_name": item.get("worker_name") or "",
         "amount_kes": deduction_amount, "previous_deduction_kes": previous_deduction, "total_deduction_kes": new_deduction,
         "gross_amount_kes": gross, "remaining_amount_kes": new_amount, "reason": reason,
-        "admin_email": (admin.get("email") or "").lower(), "created_at": datetime.now(),
+        "admin_email": admin_email, "created_at": datetime.now(),
     })
     await asyncio.to_thread(batch.commit)
-    logger.info("Main admin %s deducted KES %s from %s earning for job %s: %s", (admin.get("email") or "").lower(), deduction_amount, source, job_id, reason)
+    logger.info("%s adjusted KES %s on %s earning for job %s: %s", admin_email, deduction_amount, source, job_id, reason)
     return {"job_id": job_id, "source": source, "deduction_kes": deduction_amount, "total_deduction_kes": new_deduction, "gross_amount_kes": gross, "amount_kes": new_amount, "reason": reason}
 
 
@@ -13950,7 +13969,7 @@ def _human_build_available_segments(job, now):
 
 @app.post("/human-transcription/jobs/{job_id}/assign")
 async def human_admin_assign(job_id: str, request: Request):
-    _require_human_job_admin(request)
+    _require_admin(request)
     payload = await request.json()
     job = await _human_job(job_id)
     if payload.get("supervised_starter") is not True:
@@ -14018,7 +14037,7 @@ async def human_admin_assign(job_id: str, request: Request):
 @app.post("/human-transcription/jobs/{job_id}/assign-whole")
 async def human_admin_assign_whole(job_id: str, request: Request):
     """Urgent work: one worker takes the entire job, whatever their rating."""
-    _require_human_job_admin(request)
+    _require_admin(request)
     payload = await request.json()
     worker_uid = str(payload.get("worker_uid") or "").strip()
     if not worker_uid:
@@ -14030,7 +14049,7 @@ async def human_admin_assign_whole(job_id: str, request: Request):
     await _human_require_worker_online_for_overtime(worker_uid, worker_profile)
     if job.get("pdf_review"):
         reviewer_rating = await _human_worker_rating_summary(worker_uid, worker_profile)
-        if reviewer_rating["average"] is None or reviewer_rating["average"] < MIN_PROOFREADER_RATING:
+        if not reviewer_rating.get("count") or reviewer_rating["average"] < MIN_PROOFREADER_RATING:
             raise HTTPException(status_code=409, detail="A whole-file human proofreader must be rated at least 4.5/5.")
     verified_actor = {
         "uid": worker_uid,
@@ -14051,7 +14070,7 @@ async def human_admin_assign_whole(job_id: str, request: Request):
 
 @app.post("/human-transcription/jobs/{job_id}/assign-proofreader")
 async def human_admin_assign_proofreader(job_id: str, request: Request):
-    admin = _require_human_job_admin(request)
+    admin = _require_admin(request)
     payload = await request.json()
     transcript_override = None
     transcript_html_override = None
@@ -14066,7 +14085,7 @@ async def human_admin_assign_proofreader(job_id: str, request: Request):
     proofreader_profile = await _load_profile(worker_uid) or {}
     await _human_require_worker_online_for_overtime(worker_uid, proofreader_profile)
     proofreader_rating = await _human_worker_rating_summary(worker_uid, proofreader_profile)
-    if proofreader_rating["average"] is None or proofreader_rating["average"] < MIN_PROOFREADER_RATING:
+    if not proofreader_rating.get("count") or proofreader_rating["average"] < MIN_PROOFREADER_RATING:
         raise HTTPException(status_code=409, detail="Only workers rated 4.5/5 or higher can proofread.")
     if await _human_worker_has_active_assignment(worker_uid):
         raise HTTPException(status_code=409, detail="This worker must finish their current assignment before taking proofreading work.")
@@ -16805,7 +16824,9 @@ async def admin_put_general_job_guidelines(request: Request):
 RATING_AGENT_MODEL_CHAIN = (("gemini-3.8-flash", "gemini"),)
 HUMAN_RATING_COLLECTION = "human_worker_ratings"
 HUMAN_RATING_COUNTER_COLLECTION = "human_worker_rating_counters"
-HUMAN_RATING_EVERY_N = 4
+HUMAN_RATING_EVERY_N = 1  # every submitted job is rated
+HUMAN_PAY_DEDUCTION_MAX_RATING = 2  # a rating of 2 or below is not paid
+HUMAN_DEFAULT_WORKER_RATING = 5.0  # new workers start at 5 until they are rated
 RATING_AGENT_INSTRUCTIONS_DOC = ("admin_settings", "rating_agent_instructions")
 RATING_AGENT_DEFAULT_INSTRUCTIONS = (
     "You are the TypeMyworDz Rating Agent. You assess ONE submitted transcription assignment from a worker and rate the worker's work out of 5.\n"
@@ -16874,7 +16895,73 @@ async def _rating_apply(rating_id, worker_uid, job_id, rating, comments, applied
         "updatedAt": firestore.SERVER_TIMESTAMP,
     })
     summary = await _human_worker_rating_summary(worker_uid, force_refresh=True)
+    await _rating_settle_pay_and_standing(rating_id, worker_uid, job_id, rating, comments, summary)
     return summary
+
+
+def _rating_pay_source(job, role, segment_id):
+    if role == "proofreader":
+        return "proofreader", None
+    if segment_id and segment_id != "main":
+        return "segment", segment_id
+    return ("pdf" if str((job or {}).get("job_type") or "").strip().lower() == "pdf_job" else "job"), None
+
+
+async def _rating_notify_worker(worker_uid, title, body, kind):
+    try:
+        await _create_user_notification(worker_uid, "rating-%s:%s" % (kind, uuid.uuid4().hex[:12]), "worker_notice", title, body, route="", requires_action=False)
+    except Exception as exc:
+        logger.warning("Rating notice failed for %s: %s", worker_uid, exc)
+
+
+async def _rating_settle_pay_and_standing(rating_id, worker_uid, job_id, rating, comments, summary):
+    """A rating of 2 or below removes the pay for that submission (the worker is told why);
+    changing it back to 3 or more restores that pay. A running average under 3 sends the worker back to training."""
+    try:
+        ref = db.collection(HUMAN_RATING_COLLECTION).document(rating_id)
+        record = (await asyncio.to_thread(ref.get)).to_dict() or {}
+        job = await _human_job(str(job_id or ""))
+        source, segment_id = _rating_pay_source(job, str(record.get("role") or ""), str(record.get("segment_id") or ""))
+        label = str(job.get("title") or job.get("job_name") or job.get("original_filename") or job.get("filename") or str(job_id)[:8])[:80]
+        taken = int(record.get("auto_deduction_kes") or 0)
+        if rating <= HUMAN_PAY_DEDUCTION_MAX_RATING and not record.get("auto_deduction_done"):
+            reason = "Rated %d/5 by the Rating Agent (2 or below is not paid). %s" % (rating, str(comments or "").strip())[:480]
+            try:
+                result = await _human_worker_deduct(str(job_id), source, segment_id, None, reason[:500], "rating-agent")
+                amount = int(result.get("deduction_kes") or 0)
+                await asyncio.to_thread(ref.update, {"auto_deduction_done": True, "auto_deduction_kes": amount, "auto_deduction_error": "", "updatedAt": firestore.SERVER_TIMESTAMP})
+                body = "Your submission for \"%s\" was rated %d/5, and a rating of 2 or below is not paid, so KES %d was deducted from this job.\n\nReasons from the review:\n%s\n\nIf you think the rating is wrong, you can dispute it from your ratings." % (label, rating, amount, str(comments or "No comments were recorded.").strip()[:1500])
+                if amount > 0:
+                    await _rating_notify_worker(worker_uid, "Pay deducted for a job rated %d/5" % rating, body, "deduction")
+            except HTTPException as exc:
+                await asyncio.to_thread(ref.update, {"auto_deduction_error": str(exc.detail)[:300], "updatedAt": firestore.SERVER_TIMESTAMP})
+        elif rating > HUMAN_PAY_DEDUCTION_MAX_RATING and taken > 0:
+            try:
+                await _human_worker_deduct(str(job_id), source, segment_id, -taken, "Rating changed to %d/5; the automatic deduction was reversed." % rating, "rating-agent")
+                await asyncio.to_thread(ref.update, {"auto_deduction_done": False, "auto_deduction_kes": 0, "auto_deduction_error": "", "updatedAt": firestore.SERVER_TIMESTAMP})
+                await _rating_notify_worker(worker_uid, "Pay restored for a reviewed job", "The rating for \"%s\" was changed to %d/5, so the KES %d deducted earlier has been put back." % (label, rating, taken), "restored")
+            except HTTPException as exc:
+                await asyncio.to_thread(ref.update, {"auto_deduction_error": str(exc.detail)[:300], "updatedAt": firestore.SERVER_TIMESTAMP})
+    except Exception:
+        logger.exception("Could not settle pay for rating %s", rating_id)
+    await _human_rating_check_standing(worker_uid, summary)
+
+
+async def _human_rating_check_standing(worker_uid, summary):
+    """Send an approved worker back to training when their average falls below the required rating."""
+    try:
+        if not summary or not int(summary.get("count") or 0) or summary.get("average") is None or summary["average"] >= MIN_HUMAN_WORKER_RATING:
+            return
+        profile = await _load_profile(worker_uid) or {}
+        email = str(profile.get("email") or "").strip().lower()
+        if profile.get("workerApproved") is not True or profile.get("worker_retraining_required") is True:
+            return
+        if email and (is_admin_user(email) or is_human_job_admin(email) or is_human_subadmin(email)):
+            return
+        reason = "Your average rating is %.2f/5; at least %g/5 is required." % (summary["average"], MIN_HUMAN_WORKER_RATING)
+        await _human_shift_demote_worker(worker_uid, profile, reason, typing_retest=True)
+    except Exception:
+        logger.exception("Could not check worker standing for %s", worker_uid)
 
 
 async def _rating_agent_run(rating_id):
@@ -17052,6 +17139,7 @@ async def admin_apply_worker_rating(rating_id: str, request: Request):
         "applied_by": str(actor.get("email") or "").lower(), "updatedAt": firestore.SERVER_TIMESTAMP,
     })
     summary = await _human_worker_rating_summary(worker_uid, force_refresh=True)
+    await _rating_settle_pay_and_standing(rating_id, worker_uid, str(record.get("job_id") or ""), rating, str(record.get("comments") or ""), summary)
     return {"status": "applied", "id": rating_id, "worker_average": summary.get("average"), "worker_rating_count": summary.get("count")}
 
 
@@ -22153,6 +22241,7 @@ async def trainee_status(request: Request):
             "submissions": profile.get("trainingSubmissions") or {},
             "results": results,
             "redo_levels": [int(item) for item in (profile.get("trainingRedoLevels") or []) if str(item).isdigit()],
+            "typing_retest_required": profile.get("typing_retest_required") is True,
             "redo_message": profile.get("trainingRedoMessage") or "",
             "waitlisted": str(profile.get("traineeStatus") or "").lower() == "waitlisted" or str(profile.get("trainingStatus") or "").lower() == "waitlisted",
         },
@@ -22621,6 +22710,20 @@ async def _declined_terms_monitor():
         await asyncio.sleep(3600)
 
 
+@app.post("/human-transcription/trainee/typing-retest")
+async def trainee_typing_retest(request: Request):
+    actor = await _trainee_actor(request)
+    profile = actor["profile"]
+    if profile.get("typing_retest_required") is not True:
+        return {"passed": True, "already_clear": True}
+    payload = await request.json()
+    result = _validated_trainee_typing_test((payload or {}).get("typing_test"))
+    await asyncio.to_thread(db.collection("users").document(actor["uid"]).set, {
+        "typing_retest_required": False, "typing_retest_passed_at": datetime.now().isoformat(),
+        "typing_retest_wpm": result.get("wpm"), "updatedAt": firestore.SERVER_TIMESTAMP}, merge=True)
+    return {"passed": True, "wpm": result.get("wpm")}
+
+
 @app.post("/human-transcription/trainee/training/{level}/submit")
 async def trainee_submit_training(level: int, request: Request):
     actor = await _trainee_actor(request)
@@ -22634,6 +22737,8 @@ async def trainee_submit_training(level: int, request: Request):
         raise HTTPException(status_code=400, detail="That training module does not exist.")
     if not db:
         raise HTTPException(status_code=503, detail="The training records are unavailable.")
+    if level == len(TRAINING_LEVELS) and profile.get("typing_retest_required") is True:
+        raise HTTPException(status_code=409, detail="Pass the typing test first. It is shown at the top of the Training Room.")
     current_level = max(1, int(profile.get("trainingLevel") or 1))
     prior_submissions = profile.get("trainingSubmissions") or {}
     if str(prior_submissions.get(str(level)) or "").lower() == "submitted":
