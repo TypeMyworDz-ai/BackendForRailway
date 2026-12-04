@@ -77,6 +77,14 @@ def _existing(path):
     return snap.to_dict() if snap.exists else None
 
 
+GITUKU_BUSINESS_COLLECTION = "gituku_business"
+
+
+def _gituku_business_emails():
+    import os
+    return {e.strip().lower() for e in os.environ.get("GITUKU_BUSINESS_EMAILS", "").split(",") if e.strip()}
+
+
 def _authorize(caller, op, path, data=None):
     """Raise 403 unless this caller may perform op on path."""
     if caller["_admin"]:
@@ -85,6 +93,12 @@ def _authorize(caller, op, path, data=None):
     if len(parts) != 2:
         _deny()
     coll, doc_id = parts
+    if coll == GITUKU_BUSINESS_COLLECTION:
+        # Business records for Gituku's Furniture & Woodwork: the super admin
+        # (above) and the partners listed in GITUKU_BUSINESS_EMAILS only.
+        if doc_id == "ledger" and (caller.get("email") or "").strip().lower() in _gituku_business_emails():
+            return
+        _deny()
     uid = caller["uid"]
     if coll == "users":
         if doc_id != uid:
