@@ -96,7 +96,7 @@ def _authorize(caller, op, path, data=None):
     if coll == GITUKU_BUSINESS_COLLECTION:
         # Business records for Gituku's Furniture & Woodwork: the super admin
         # (above) and the partners listed in GITUKU_BUSINESS_EMAILS only.
-        if doc_id == "ledger" and (caller.get("email") or "").strip().lower() in _gituku_business_emails():
+        if doc_id in ("ledger", "documents") and (caller.get("email") or "").strip().lower() in _gituku_business_emails():
             return
         _deny()
     uid = caller["uid"]
