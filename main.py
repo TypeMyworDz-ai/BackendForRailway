@@ -1532,7 +1532,7 @@ def transcription_credits_exempt(user_email: str) -> bool:
 # never grants the app-wide admin dashboard, never bypasses the paywall for
 # AI transcription or Ask TypeMyworDz, and never exempts anything except the
 # human-transcription jobs these accounts personally own as the "client".
-HUMAN_JOB_ADMIN_EMAILS = ['info@typemywordz.ai', 'gracenyaitara@gmail.com', 'donotgrowweary95@gmail.com', 'priscillamuthoni010@gmail.com']
+HUMAN_JOB_ADMIN_EMAILS = ['gracenyaitara@gmail.com']
 USER_NOTIFICATION_COLLECTION = "user_notifications"
 
 
@@ -12996,7 +12996,7 @@ def _human_is_words_only_subadmin(email):
     return str(email or "").strip().lower() in HUMAN_WORDS_ONLY_SUBADMIN_EMAILS
 
 
-HUMAN_HYBRID_WORKER_SUBADMIN_EMAILS = {"priscillamuthoni010@gmail.com", "info@typemywordz.ai"}
+HUMAN_HYBRID_WORKER_SUBADMIN_EMAILS = set()
 
 
 def _human_is_hybrid_email(email):
