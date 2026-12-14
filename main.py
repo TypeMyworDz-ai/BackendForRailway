@@ -16231,7 +16231,7 @@ MODEL_ROUTE_EXTRA_MODELS = {
 }
 # Every model in the shared catalogue is available on each independently
 # configured Human Work agent route; each route still keeps its own saved chain.
-_MODEL_ROUTE_CACHE = {"at": 0.0, "routes": {}, "human_work_stt": {}}
+_MODEL_ROUTE_CACHE = {"at": 0.0, "routes": {}, "human_work_stt": {}, "research_models": []}
 _MODEL_ROUTE_TTL_SECONDS = 30
 
 
@@ -16251,11 +16251,13 @@ def _model_route_overrides():
         data = (snap.to_dict() if snap.exists else None) or {}
         routes = data.get("routes") if isinstance(data.get("routes"), dict) else {}
         human_work_stt = data.get("human_work_stt") if isinstance(data.get("human_work_stt"), dict) else {}
+        research_models = [str(m) for m in (data.get("research_models") or []) if isinstance(m, str)]
     except Exception as exc:  # never let settings block a job
         logger.warning("Model routing settings could not be read; using defaults: %s", exc)
         routes = _MODEL_ROUTE_CACHE["routes"]
         human_work_stt = _MODEL_ROUTE_CACHE.get("human_work_stt") or {}
-    _MODEL_ROUTE_CACHE.update({"at": now, "routes": routes, "human_work_stt": human_work_stt})
+        research_models = _MODEL_ROUTE_CACHE.get("research_models") or []
+    _MODEL_ROUTE_CACHE.update({"at": now, "routes": routes, "human_work_stt": human_work_stt, "research_models": research_models})
     return routes
 
 
@@ -16298,7 +16300,8 @@ async def admin_get_model_routing(request: Request):
             "customised": bool(chosen),
             "available_models": [{"id": model_id, "label": details[1], "provider": details[0]} for model_id, details in route_options.items()],
         })
-    return {"routes": routes, "models": [{"id": k, "label": v[1], "provider": v[0]} for k, v in options.items()]}
+    research_ids = [m for m in (_MODEL_ROUTE_CACHE.get("research_models") or []) if m in options]
+    return {"routes": routes, "research_models": research_ids, "models": [{"id": k, "label": v[1], "provider": v[0]} for k, v in options.items()]}
 
 
 def _model_route_overrides_fresh():
@@ -16390,6 +16393,19 @@ async def admin_put_human_work_stt_routing(request: Request):
 async def admin_put_model_routing(request: Request):
     _require_admin(request)
     payload = await request.json()
+    if "research_model" in payload:
+        research_id = ASK_MODEL_ALIASES.get(str(payload.get("research_model") or "").strip(), str(payload.get("research_model") or "").strip())
+        research_options = _model_route_options()
+        if research_id not in research_options or research_options[research_id][0] != "zai":
+            raise HTTPException(status_code=400, detail="Research with web search is only available for GLM models.")
+        await asyncio.to_thread(_model_route_overrides_fresh)
+        current = list(_MODEL_ROUTE_CACHE.get("research_models") or [])
+        current = [m for m in current if m != research_id]
+        if payload.get("enabled"):
+            current.append(research_id)
+        await asyncio.to_thread(db.collection("admin_settings").document("model_routing").set, {"research_models": current, "updatedAt": firestore.SERVER_TIMESTAMP}, merge=True)
+        _MODEL_ROUTE_CACHE["at"] = 0.0
+        return {"status": "saved", "research_models": current}
     key = str(payload.get("key") or "")
     if key not in MODEL_ROUTES:
         raise HTTPException(status_code=400, detail="Unknown job type.")
@@ -17647,7 +17663,13 @@ def _zai_research_blocking(prompt, model_id="glm-5.4"):
 
 def _human_research_blocking(prompt):
     """Try every online research route in turn; the job only stops if all of them fail."""
-    routes = (
+    try:
+        _model_route_overrides()
+        chosen = [m for m in (_MODEL_ROUTE_CACHE.get("research_models") or []) if m.startswith("glm-")]
+    except Exception:
+        chosen = []
+    chosen_routes = tuple((m + "-web-search", (lambda mid=m: _zai_research_blocking(prompt, mid))) for m in chosen)
+    routes = chosen_routes + (
         ("gemini-3.8-flash", lambda: _gemini_research_blocking(prompt, "gemini-3.8-flash", 2)),
         ("gemini-3.5-flash-lite", lambda: _gemini_research_blocking(prompt, "gemini-3.5-flash-lite", 2)),
         ("glm-5.4-web-search", lambda: _zai_research_blocking(prompt)),
