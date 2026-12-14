@@ -4869,12 +4869,13 @@ OPENAI_FORMAT_ENDPOINTS = {
     "zai": ("https://api.z.ai/api/paas/v4/chat/completions", lambda: os.environ.get("ZAI_API_KEY")),
     "xiaomi": ("https://api.xiaomimimo.com/v1/chat/completions", lambda: os.environ.get("XIAOMI_API_KEY")),
     "xai": ("https://api.x.ai/v1/chat/completions", lambda: os.environ.get("XAI_API_KEY")),
+    "qwen": ("https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions", lambda: os.environ.get("QWEN_API_KEY")),
 }
 # Providers whose answer-length field is max_completion_tokens (reasoning tokens
 # count against it) rather than max_tokens.
 OPENAI_FORMAT_COMPLETION_TOKEN_PROVIDERS = {"openai", "xiaomi", "xai"}
 # Models that read text only: a question with pictures goes to ChatGPT Luna.
-TEXT_ONLY_OPENAI_FORMAT_MODELS = {"glm-5.3-flash", "glm-5.3", "glm-5.3-flashx", "deepseek-v4-pro"}
+TEXT_ONLY_OPENAI_FORMAT_MODELS = {"glm-5.3-flash", "glm-5.3", "glm-5.3-flashx", "glm-5.4", "deepseek-v4-pro", "qwen4-max", "qwen4-35b-a3b"}
 
 # Keep the admin-facing selector stable while sending Mistral's canonical API id.
 MISTRAL_API_MODEL_ALIASES = {"mistral-large-4": "mistral-large-4-0"}
@@ -16218,6 +16219,10 @@ MODEL_ROUTE_EXTRA_MODELS = {
     # Extra models for Model routing only; never shown in Ask TypeMyworDz.
     "deepseek-v4-pro": ("deepseek", "DeepSeek V4 Pro"),
     "glm-5.3-flashx": ("zai", "GLM 5.3 FlashX"),
+    "glm-5.4": ("zai", "GLM 5.4"),
+    "gpt-6.2-sol": ("openai", "ChatGPT 6.2 Sol"),
+    "qwen4-max": ("qwen", "Qwen4 Max"),
+    "qwen4-35b-a3b": ("qwen", "Qwen4 35B A3B"),
     "gpt-6.1-terra": ("openai", "ChatGPT 6.1 Terra"),
     "gpt-6-astra": ("openai", "ChatGPT 6 Astra"),
     "claude-opus-5-5": ("claude", "Claude Opus 5.5"),
@@ -17615,11 +17620,37 @@ def _claude_research_blocking(prompt, model_id="claude-haiku-5-5"):
     return f"{text or 'Web search completed; see the sources below.'}\n\n" + "\n\n".join(details)
 
 
+def _zai_research_blocking(prompt, model_id="glm-5.4"):
+    """Online research through Z.ai's own web-search tool, so GLM can research without Google."""
+    key = os.environ.get("ZAI_API_KEY")
+    if not key:
+        raise RuntimeError("Z.ai is not configured for web research.")
+    response = requests.post(
+        "https://api.z.ai/api/paas/v4/chat/completions",
+        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+        json={"model": model_id, "messages": [{"role": "user", "content": prompt}], "max_tokens": 4000,
+              "thinking": {"type": "disabled"},
+              "tools": [{"type": "web_search", "web_search": {"enable": True, "search_result": True, "search_engine": "search-prime", "count": 5}}]},
+        timeout=(15, 120),
+    )
+    response.raise_for_status()
+    data = response.json()
+    text = str((((data.get("choices") or [{}])[0]).get("message") or {}).get("content") or "").strip()
+    results = data.get("web_search") or []
+    sources = [f"- {str(r.get('title') or '').strip()}: {str(r.get('link') or r.get('url') or '').strip()}" for r in results if (r.get("link") or r.get("url"))]
+    if not sources:
+        if text.casefold().strip() in {"no_searched_terms", "no searched terms", "none"}:
+            return "NO_SEARCHED_TERMS"
+        raise RuntimeError("Z.ai web search returned no sources.")
+    return f"{text or 'Web search completed; see the sources below.'}\n\nACTUAL SEARCH SOURCES:\n" + "\n".join(dict.fromkeys(sources))
+
+
 def _human_research_blocking(prompt):
     """Try every online research route in turn; the job only stops if all of them fail."""
     routes = (
         ("gemini-3.8-flash", lambda: _gemini_research_blocking(prompt, "gemini-3.8-flash", 2)),
         ("gemini-3.5-flash-lite", lambda: _gemini_research_blocking(prompt, "gemini-3.5-flash-lite", 2)),
+        ("glm-5.4-web-search", lambda: _zai_research_blocking(prompt)),
         ("claude-haiku-5-5", lambda: _claude_research_blocking(prompt)),
     )
     last = None
